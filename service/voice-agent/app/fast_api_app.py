@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import contextlib
+import asyncio
+
+import aiohttp
 import os
 from collections.abc import AsyncIterator
 
@@ -24,7 +27,12 @@ from google.adk.runners import Runner
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
-from app.campaign_api import router as campaign_router
+from app.vendor_campaigns import router as vendor_router
+from app.campaign_worker import worker
+from app.exotel_client import ExotelClient, ExotelConfig
+from app.outbound_calls import OutboundCallService
+from app.exotel_verification import DirectSourceVerifier
+from fastapi.responses import FileResponse
 from app.campaign_store import build_campaign_store
 from app.exotel_adapter import router as exotel_router
 
@@ -66,8 +74,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         task_store=InMemoryTaskStore(),
         rpc_path=f"/a2a/{adk_app.name}",
     )
-    yield
-    await campaign_store.close()
+    http_session = aiohttp.ClientSession()
+    required = ["EXOTEL_ACCOUNT_SID", "EXOTEL_API_KEY", "EXOTEL_API_TOKEN", "EXOTEL_CALLER_ID", "EXOTEL_STREAM_URL", "EXOTEL_STATUS_CALLBACK"]
+    if all(os.getenv(key) for key in required):
+        config = ExotelConfig(account_sid=os.environ[required[0]], api_key=os.environ[required[1]], api_token=os.environ[required[2]], caller_id=os.environ[required[3]], stream_url=os.environ[required[4]], status_callback=os.environ[required[5]], api_base_url=os.getenv("EXOTEL_API_BASE_URL") or os.getenv("EXOTEL_BASE_URL") or "https://api.in.exotel.com")
+        app.state.outbound_call_service = OutboundCallService(campaign_store, ExotelClient(config, http_session))
+    if os.getenv("EXOTEL_DIRECT_SOURCE_NETWORKS"):
+        verifier = DirectSourceVerifier(os.environ["EXOTEL_DIRECT_SOURCE_NETWORKS"].split(","))
+        app.state.exotel_callback_verifier = verifier
+        app.state.exotel_stream_verifier = verifier
+    task = asyncio.create_task(worker(app))
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await http_session.close()
+        await campaign_store.close()
 
 
 app: FastAPI = get_fast_api_app(
@@ -83,7 +107,12 @@ app.title = "voice-agent"
 app.description = "API for interacting with the Agent voice-agent"
 # register the our Exotel router's endpoints with our FastAPI application.
 app.include_router(exotel_router)
-app.include_router(campaign_router)
+app.include_router(vendor_router)
+
+
+@app.get("/campaign-ui", include_in_schema=False)
+async def campaign_ui():
+    return FileResponse(os.path.join(AGENT_DIR, "app", "campaign_ui.html"))
 
 
 # Main execution

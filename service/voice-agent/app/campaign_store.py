@@ -181,6 +181,11 @@ class CampaignStore:
             await session.commit()
             return await session.get(CallRecord, call_id)
 
+    async def append_transcript(self, call_id: str, speaker: str, text: str) -> None:
+        async with self._session() as session:
+            await session.execute(update(CallRecord).where(CallRecord.id == call_id).values(transcript=CallRecord.transcript + f"{speaker}: {text}\n"))
+            await session.commit()
+
     async def mark_dial_outcome_unknown(self, call_id: str) -> None:
         """Record uncertainty without overwriting a later update or bound SID."""
         async with self._session() as session:

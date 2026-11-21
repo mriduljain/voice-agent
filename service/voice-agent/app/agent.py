@@ -31,6 +31,14 @@ from dotenv import load_dotenv
 env_path = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(env_path)
 
+def instructions_for_session(context):
+    config = context.state.get("vendor_business_config")
+    if not config:
+        return build_instructions(BUSINESS_CONFIG)
+    from .instructions import VOICE_INSTRUCTIONS
+    return f"{VOICE_INSTRUCTIONS}\nBusiness: {config['name']}\nVendor instructions: {config['prompt']}\nApproved business information: {config['business_info']}"
+
+
 root_agent = Agent(
     # Keep in sync with agents-cli-manifest.yaml: agents-cli derives this name
     # from the project `name:` recorded there, and telemetry reports it as
@@ -41,7 +49,7 @@ root_agent = Agent(
         "VOICE_MODEL",
         "gemini-live-2.5-flash-native-audio",
     ),
-    instruction=build_instructions(BUSINESS_CONFIG),
+    instruction=instructions_for_session,
 )
 
 app = App(

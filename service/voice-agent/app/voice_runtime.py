@@ -48,10 +48,12 @@ class LiveVoiceCall:
         *,
         app_name: str,
         business_hint: str = "",
+        business_config: dict | None = None,
     ) -> None:
         self.runner = runner
         self.app_name = app_name
         self.business_hint = business_hint
+        self.business_config = business_config
         self.user_id = f"voice-user-{uuid.uuid4()}"
         self.session_id: str | None = None
         self.queue = LiveRequestQueue()
@@ -61,6 +63,7 @@ class LiveVoiceCall:
             self.runner.session_service.create_session(
                 app_name=self.app_name,
                 user_id=self.user_id,
+                **({"state": {"vendor_business_config": self.business_config}} if self.business_config else {}),
             )
         )
         self.session_id = session.id

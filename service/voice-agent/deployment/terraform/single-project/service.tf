@@ -24,6 +24,9 @@ resource "google_cloud_run_v2_service" "app" {
   }
 
   template {
+    # Live audio sessions can outlast the Cloud Run default request timeout.
+    timeout = "3600s"
+
     containers {
       image = "us-docker.pkg.dev/cloudrun/container/hello"
 
@@ -48,6 +51,8 @@ resource "google_cloud_run_v2_service" "app" {
       }
 
       resources {
+        # The campaign poller must continue running between HTTP requests.
+        cpu_idle = false
         limits = {
           cpu    = "1"
           memory = "4Gi"
