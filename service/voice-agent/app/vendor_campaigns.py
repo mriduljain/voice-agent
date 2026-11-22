@@ -12,6 +12,7 @@ from openpyxl import load_workbook
 from collections import Counter
 from datetime import datetime, timezone
 from uuid import uuid4
+from typing import Literal
 
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
@@ -19,11 +20,12 @@ from google.oauth2 import id_token
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, select
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.campaign_store import Base, CallRecord, Campaign, utc_now
-from app.call_summaries import CallSummary
+from app.call_summaries import CallSummary, SummaryJob
+from app.production_routes import is_production
 
 router = APIRouter(prefix="/vendor", tags=["vendor campaigns"])
 
@@ -47,6 +49,30 @@ class CampaignBudget(Base):
     budget_minor: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+class CallBudgetReservation(Base):
+    __tablename__ = "call_budget_reservations"
+    call_id: Mapped[str] = mapped_column(ForeignKey("call_records.id"), primary_key=True)
+    campaign_id: Mapped[str] = mapped_column(ForeignKey("campaigns.id"), index=True)
+    amount_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+
+
+class CallReconciliation(Base):
+    __tablename__ = "call_reconciliations"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    call_id: Mapped[str] = mapped_column(ForeignKey("call_records.id"), index=True)
+    vendor_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    resolution: Mapped[str] = mapped_column(String(32), nullable=False)
+    evidence: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class CallReconciliationActor(Base):
+    __tablename__ = "call_reconciliation_actors"
+    reconciliation_id: Mapped[str] = mapped_column(ForeignKey("call_reconciliations.id"), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(255), nullable=False)
+
+
 class SellerCallDetails(Base):
     __tablename__ = "seller_call_details"
     call_id: Mapped[str] = mapped_column(ForeignKey("call_records.id"), primary_key=True)
@@ -54,8 +80,8 @@ class SellerCallDetails(Base):
     details_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
-def vendor(authorization: str = Header(default="")) -> str:
-    """Map administrator-provisioned bearer tokens to vendor IDs, fail closed."""
+def resolve_identity(authorization: str) -> tuple[str, str, str]:
+    """Return broker, actor and role from verified Google identity or a local key."""
     token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
     client_id = os.getenv("GOOGLE_SIGNIN_CLIENT_ID", "")
     if token and client_id:
@@ -63,12 +89,17 @@ def vendor(authorization: str = Header(default="")) -> str:
             claims = id_token.verify_oauth2_token(token, GoogleRequest(), client_id)
             subjects = json.loads(os.getenv("VENDOR_GOOGLE_USERS", "{}"))
             subject = claims.get("sub")
-            if isinstance(subjects, dict) and isinstance(subject, str):
-                vendor_id = subjects.get(subject)
-                if isinstance(vendor_id, str) and vendor_id:
-                    return vendor_id
+            entry = subjects.get(subject) if isinstance(subjects, dict) and isinstance(subject, str) else None
+            if isinstance(entry, str) and entry and not is_production():
+                return entry, f"google:{subject}", "admin"
+            if isinstance(entry, dict):
+                vendor_id, role = entry.get("vendor_id"), entry.get("role")
+                if isinstance(vendor_id, str) and vendor_id and role in ("admin", "operator", "viewer"):
+                    return vendor_id, f"google:{subject}", role
         except Exception:
             pass
+    if is_production():
+        raise HTTPException(401, "Invalid vendor credentials", headers={"WWW-Authenticate": "Bearer"})
     try:
         credentials = json.loads(os.getenv("VENDOR_API_KEYS", "{}"))
     except (ValueError, TypeError):
@@ -76,13 +107,37 @@ def vendor(authorization: str = Header(default="")) -> str:
     if token and isinstance(credentials, dict):
         for vendor_id, key in credentials.items():
             if isinstance(vendor_id, str) and vendor_id and isinstance(key, str) and key and hmac.compare_digest(token, key):
-                return vendor_id
+                return vendor_id, "shared-api-key", "admin"
     raise HTTPException(401, "Invalid vendor credentials", headers={"WWW-Authenticate": "Bearer"})
+
+
+def vendor(authorization: str = Header(default="")) -> str:
+    return resolve_identity(authorization)[0]
+
+
+def require_operator(authorization: str = Header(default="")) -> tuple[str, str, str]:
+    identity = resolve_identity(authorization)
+    if identity[2] not in ("admin", "operator"):
+        raise HTTPException(403, "Campaign management permission required")
+    return identity
+
+
+def require_admin(authorization: str = Header(default="")) -> tuple[str, str, str]:
+    identity = resolve_identity(authorization)
+    if identity[2] != "admin":
+        raise HTTPException(403, "Broker administrator permission required")
+    return identity
 
 
 @router.get("/auth/config")
 def auth_config():
-    return {"google_client_id": os.getenv("GOOGLE_SIGNIN_CLIENT_ID", "")}
+    return {"google_client_id": os.getenv("GOOGLE_SIGNIN_CLIENT_ID", ""), "local_keys_allowed": not is_production()}
+
+
+@router.get("/me")
+def current_user(authorization: str = Header(default="")):
+    vendor_id, actor_id, role = resolve_identity(authorization)
+    return {"vendor_id": vendor_id, "actor_id": actor_id, "role": role}
 
 
 class CampaignInput(BaseModel):
@@ -123,6 +178,19 @@ class BudgetInput(BaseModel):
     budget_minor: int | None = Field(default=None, ge=0, le=1000000000)
 
 
+class ReconcileInput(BaseModel):
+    resolution: Literal["no_call_created", "completed", "failed", "busy", "no-answer"]
+    carrier_sid: str | None = Field(default=None, min_length=1, max_length=100)
+    evidence: str = Field(min_length=10, max_length=1000)
+
+    @field_validator("evidence")
+    @classmethod
+    def evidence_not_blank(cls, value):
+        if len(value.strip()) < 10:
+            raise ValueError("Describe the carrier evidence")
+        return value.strip()
+
+
 class Schedule(BaseModel):
     scheduled_at: datetime
 
@@ -155,7 +223,7 @@ async def list_campaigns(request: Request, vendor_id: str = Depends(vendor)):
         return [campaign_json(*row) for row in result.all()]
 
 
-@router.post("/campaigns", status_code=201)
+@router.post("/campaigns", status_code=201, dependencies=[Depends(require_operator)])
 async def create_campaign(payload: CampaignInput, request: Request, vendor_id: str = Depends(vendor)):
     campaign = Campaign(id=str(uuid4()), name=payload.name, business_name=payload.business_name, approved=False)
     settings = VendorCampaign(campaign_id=campaign.id, vendor_id=vendor_id, prompt=payload.prompt, business_info=payload.business_info, enabled=False)
@@ -172,7 +240,7 @@ async def get_campaign(campaign_id: str, request: Request, vendor_id: str = Depe
     return campaign_json(*(await owned(request, vendor_id, campaign_id)))
 
 
-@router.put("/campaigns/{campaign_id}")
+@router.put("/campaigns/{campaign_id}", dependencies=[Depends(require_operator)])
 async def update_campaign(campaign_id: str, payload: CampaignInput, request: Request, vendor_id: str = Depends(vendor)):
     await owned(request, vendor_id, campaign_id)
     async with store(request)._session() as session:
@@ -201,12 +269,12 @@ async def add_sellers(request, campaign_id, vendor_id, sellers):
     return {"imported": len(sellers)}
 
 
-@router.post("/campaigns/{campaign_id}/sellers")
+@router.post("/campaigns/{campaign_id}/sellers", dependencies=[Depends(require_operator)])
 async def import_sellers(campaign_id: str, payload: ImportSellers, request: Request, vendor_id: str = Depends(vendor)):
     return await add_sellers(request, campaign_id, vendor_id, payload.sellers)
 
 
-@router.post("/campaigns/{campaign_id}/sellers/csv")
+@router.post("/campaigns/{campaign_id}/sellers/csv", dependencies=[Depends(require_operator)])
 async def import_csv(campaign_id: str, request: Request, file: UploadFile = File(...), vendor_id: str = Depends(vendor)):
     await owned(request, vendor_id, campaign_id)
     raw = await file.read(2_000_001)
@@ -243,7 +311,7 @@ async def import_csv(campaign_id: str, request: Request, file: UploadFile = File
     return await add_sellers(request, campaign_id, vendor_id, payload.sellers)
 
 
-@router.post("/campaigns/{campaign_id}/schedule")
+@router.post("/campaigns/{campaign_id}/schedule", dependencies=[Depends(require_operator)])
 async def schedule(campaign_id: str, payload: Schedule, request: Request, vendor_id: str = Depends(vendor)):
     await owned(request, vendor_id, campaign_id)
     if payload.scheduled_at.tzinfo is None or payload.scheduled_at.utcoffset() is None:
@@ -263,12 +331,12 @@ async def schedule(campaign_id: str, payload: Schedule, request: Request, vendor
         return campaign_json(campaign, settings)
 
 
-@router.post("/campaigns/{campaign_id}/run")
+@router.post("/campaigns/{campaign_id}/run", dependencies=[Depends(require_operator)])
 async def run_campaign(campaign_id: str, request: Request, vendor_id: str = Depends(vendor)):
     return await schedule(campaign_id, Schedule(scheduled_at=utc_now()), request, vendor_id)
 
 
-@router.post("/campaigns/{campaign_id}/pause")
+@router.post("/campaigns/{campaign_id}/pause", dependencies=[Depends(require_operator)])
 async def pause(campaign_id: str, request: Request, vendor_id: str = Depends(vendor)):
     await owned(request, vendor_id, campaign_id)
     async with store(request)._session() as session:
@@ -278,11 +346,16 @@ async def pause(campaign_id: str, request: Request, vendor_id: str = Depends(ven
     return {"paused": True}
 
 
-@router.put("/campaigns/{campaign_id}/budget")
+@router.put("/campaigns/{campaign_id}/budget", dependencies=[Depends(require_admin)])
 async def update_budget(campaign_id: str, payload: BudgetInput, request: Request, vendor_id: str = Depends(vendor)):
     await owned(request, vendor_id, campaign_id)
     async with store(request)._session() as session:
+        await session.execute(update(VendorCampaign).where(VendorCampaign.campaign_id == campaign_id).values(enabled=VendorCampaign.enabled))
         budget = await session.get(CampaignBudget, campaign_id)
+        if budget is not None and budget.currency != payload.currency:
+            reservations = await session.scalar(select(CallBudgetReservation.call_id).where(CallBudgetReservation.campaign_id == campaign_id).limit(1))
+            if reservations:
+                raise HTTPException(409, "Currency cannot change after a call is reserved")
         if budget is None:
             budget = CampaignBudget(campaign_id=campaign_id)
             session.add(budget)
@@ -299,11 +372,71 @@ async def budget_report(campaign_id: str, request: Request, vendor_id: str = Dep
     records = await store(request).list_calls(campaign_id)
     async with store(request)._session() as session:
         budget = await session.get(CampaignBudget, campaign_id)
+        reservations = (await session.execute(select(CallBudgetReservation).where(CallBudgetReservation.campaign_id == campaign_id))).scalars().all()
     if budget is None:
         return {"configured": False, "actual_charges_available": False}
     attempts = sum(call.started_at is not None for call in records)
-    estimate = attempts * budget.estimated_cost_per_call_minor
-    return {"configured": True, "currency": budget.currency, "estimated_cost_per_call_minor": budget.estimated_cost_per_call_minor, "budget_minor": budget.budget_minor, "estimated_spend_minor": estimate, "attempted_calls": attempts, "remaining_budget_minor": max(0, budget.budget_minor - estimate) if budget.budget_minor is not None else None, "limit_enforced": False, "actual_charges_available": False}
+    reserved_ids = {item.call_id for item in reservations}
+    estimate = sum(item.amount_minor for item in reservations) + sum(
+        budget.estimated_cost_per_call_minor for call in records
+        if call.started_at is not None and call.id not in reserved_ids
+    )
+    return {"configured": True, "currency": budget.currency, "estimated_cost_per_call_minor": budget.estimated_cost_per_call_minor, "budget_minor": budget.budget_minor, "estimated_spend_minor": estimate, "attempted_calls": attempts, "remaining_budget_minor": max(0, budget.budget_minor - estimate) if budget.budget_minor is not None else None, "limit_enforced": True, "actual_charges_available": False}
+
+
+@router.post("/campaigns/{campaign_id}/calls/{call_id}/reconcile")
+async def reconcile_call(campaign_id: str, call_id: str, payload: ReconcileInput, request: Request, vendor_id: str = Depends(vendor), identity: tuple[str, str, str] = Depends(require_operator)):
+    """Record an operator's carrier finding without automatically redialing."""
+    await owned(request, vendor_id, campaign_id)
+    if payload.resolution == "no_call_created" and payload.carrier_sid:
+        raise HTTPException(422, "A call SID is not valid when no call was created")
+    if payload.resolution != "no_call_created" and (not payload.carrier_sid or not payload.carrier_sid.strip()):
+        raise HTTPException(422, "Carrier SID is required for a carrier call")
+    async with store(request)._session() as session:
+        result = await session.execute(update(CallRecord).where(
+            CallRecord.id == call_id, CallRecord.campaign_id == campaign_id,
+            CallRecord.status == "dial_outcome_unknown", CallRecord.exotel_call_sid.is_(None),
+        ).values(status="failed" if payload.resolution == "no_call_created" else payload.resolution,
+                 exotel_call_sid=payload.carrier_sid.strip() if payload.carrier_sid else None,
+                 completed_at=utc_now(), error="Manually reconciled; see reconciliation record"))
+        if result.rowcount != 1:
+            await session.rollback()
+            raise HTTPException(409, "Call is not an unresolved dial outcome")
+        reconciliation_id = str(uuid4())
+        session.add(CallReconciliation(id=reconciliation_id, call_id=call_id, vendor_id=vendor_id,
+                    resolution=payload.resolution, evidence=payload.evidence))
+        await session.flush()
+        session.add(CallReconciliationActor(reconciliation_id=reconciliation_id, actor_id=identity[1]))
+        await session.commit()
+    return {"status": "reconciled", "resolution": payload.resolution}
+
+
+@router.get("/campaigns/{campaign_id}/calls/{call_id}/reconciliations")
+async def list_reconciliations(campaign_id: str, call_id: str, request: Request, vendor_id: str = Depends(vendor)):
+    await owned(request, vendor_id, campaign_id)
+    async with store(request)._session() as session:
+        call = await session.get(CallRecord, call_id)
+        if call is None or call.campaign_id != campaign_id:
+            raise HTTPException(404, "Call not found")
+        rows = (await session.execute(select(CallReconciliation).where(CallReconciliation.call_id == call_id).order_by(CallReconciliation.created_at))).scalars().all()
+        actors = (await session.execute(select(CallReconciliationActor).where(CallReconciliationActor.reconciliation_id.in_([row.id for row in rows])))).scalars().all()
+        by_id = {actor.reconciliation_id: actor.actor_id for actor in actors}
+        return [{"resolution": row.resolution, "evidence": row.evidence, "vendor_id": row.vendor_id, "actor_id": by_id.get(row.id), "created_at": row.created_at.isoformat()} for row in rows]
+
+
+@router.post("/campaigns/{campaign_id}/calls/{call_id}/summary/retry", dependencies=[Depends(require_operator)])
+async def retry_summary(campaign_id: str, call_id: str, request: Request, vendor_id: str = Depends(vendor)):
+    await owned(request, vendor_id, campaign_id)
+    async with store(request)._session() as session:
+        call = await session.get(CallRecord, call_id)
+        if call is None or call.campaign_id != campaign_id:
+            raise HTTPException(404, "Call not found")
+        job = await session.get(SummaryJob, call_id)
+        if job is None or job.status != "failed":
+            raise HTTPException(409, "Only failed summaries can be retried")
+        job.status, job.attempts, job.next_attempt_at = "pending", 0, utc_now()
+        await session.commit()
+    return {"status": "pending"}
 
 
 @router.get("/campaigns/{campaign_id}/calls")
@@ -312,17 +445,21 @@ async def calls(campaign_id: str, request: Request, vendor_id: str = Depends(ven
     records = await store(request).list_calls(campaign_id)
     async with store(request)._session() as session:
         summaries = (await session.execute(select(CallSummary).where(CallSummary.call_id.in_([record.id for record in records])))).scalars().all()
+        summary_jobs = (await session.execute(select(SummaryJob).where(SummaryJob.call_id.in_([record.id for record in records])))).scalars().all()
         details = (await session.execute(select(SellerCallDetails).where(SellerCallDetails.call_id.in_([record.id for record in records])))).scalars().all()
         budget = await session.get(CampaignBudget, campaign_id)
+        reservations = (await session.execute(select(CallBudgetReservation).where(CallBudgetReservation.campaign_id == campaign_id))).scalars().all()
+    reservation_by_call = {item.call_id: item for item in reservations}
+    summary_status = {job.call_id: ("not_configured" if job.status == "pending" and not os.getenv("CALL_SUMMARY_MODEL") else job.status) for job in summary_jobs}
     by_call = {summary.call_id: summary.summary for summary in summaries}
     detail_by_call = {item.call_id: item for item in details}
-    return {"metrics": dict(Counter(record.status for record in records)), "calls": [{**call_json(record), "summary": by_call.get(record.id), "scheduled_at": detail_by_call[record.id].scheduled_at.isoformat() if record.id in detail_by_call and detail_by_call[record.id].scheduled_at else None, "details": json.loads(detail_by_call[record.id].details_json) if record.id in detail_by_call else {}, "estimated_charge_minor": (budget.estimated_cost_per_call_minor if record.started_at else 0) if budget else None, "currency": budget.currency if budget else None} for record in records]}
+    return {"metrics": dict(Counter(record.status for record in records)), "calls": [{**call_json(record), "summary": by_call.get(record.id), "summary_status": summary_status.get(record.id, "completed" if record.id in by_call else "unavailable"), "scheduled_at": detail_by_call[record.id].scheduled_at.isoformat() if record.id in detail_by_call and detail_by_call[record.id].scheduled_at else None, "details": json.loads(detail_by_call[record.id].details_json) if record.id in detail_by_call else {}, "estimated_charge_minor": reservation_by_call[record.id].amount_minor if record.id in reservation_by_call else ((budget.estimated_cost_per_call_minor if record.started_at else 0) if budget else None), "currency": reservation_by_call[record.id].currency if record.id in reservation_by_call else (budget.currency if budget else None)} for record in records]}
 
 
 @router.get("/campaigns/{campaign_id}/report.csv")
 async def report(campaign_id: str, request: Request, vendor_id: str = Depends(vendor)):
     data = await calls(campaign_id, request, vendor_id)
-    fields = ["id", "seller_name", "phone_number", "status", "outcome", "transcript", "summary", "scheduled_at", "details", "estimated_charge_minor", "currency", "error", "created_at", "started_at", "answered_at", "completed_at"]
+    fields = ["id", "seller_name", "phone_number", "status", "outcome", "transcript", "summary", "summary_status", "scheduled_at", "details", "estimated_charge_minor", "currency", "error", "created_at", "started_at", "answered_at", "completed_at"]
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fields)
     writer.writeheader()

@@ -32,6 +32,7 @@ from app.campaign_worker import worker
 from app.exotel_client import ExotelClient, ExotelConfig
 from app.outbound_calls import OutboundCallService
 from app.exotel_verification import DirectSourceVerifier
+from app.production_routes import ProductionRouteGuard, is_production
 from fastapi.responses import FileResponse
 from app.campaign_store import build_campaign_store
 from app.exotel_adapter import router as exotel_router
@@ -65,7 +66,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.agent_app_name = adk_app.name
 
     campaign_store = build_campaign_store()
-    await campaign_store.initialize()
+    await campaign_store.initialize(require_migrations=is_production())
     app.state.campaign_store = campaign_store
     await attach_a2a_routes(
         app,
@@ -103,6 +104,7 @@ app: FastAPI = get_fast_api_app(
     otel_to_cloud=otel_to_cloud,
     lifespan=lifespan,
 )
+app.add_middleware(ProductionRouteGuard, enabled=is_production())
 app.title = "voice-agent"
 app.description = "API for interacting with the Agent voice-agent"
 # register the our Exotel router's endpoints with our FastAPI application.

@@ -95,3 +95,41 @@ def test_live_audio_is_resampled_and_short_turn_is_flushed(monkeypatch):
             assert struct.unpack("<1600h", first) == (1000,) * 1600
             assert struct.unpack("<1600h", remainder) == (1000,) * 40 + (0,) * 1560
             socket.send_json({"event": "stop"})
+
+
+def test_interruption_clears_carrier_and_discards_buffered_audio(monkeypatch):
+    class FakeCall:
+        def __init__(self, *args, **kwargs):
+            self.session_id = 'session'
+        async def start(self):
+            pass
+        async def events(self):
+            def audio(count, sample):
+                blob = SimpleNamespace(data=struct.pack('<' + str(count) + 'h', *([sample] * count)), mime_type='audio/pcm;rate=24000')
+                return SimpleNamespace(parts=[SimpleNamespace(inline_data=blob)])
+            # One full carrier frame and one partial frame from the old turn.
+            yield SimpleNamespace(content=audio(4800, 1000))
+            yield SimpleNamespace(content=audio(120, 1000))
+            # An interrupted event can contain content; none of its audio should play.
+            yield SimpleNamespace(interrupted=True, content=audio(120, 1000))
+            yield SimpleNamespace(content=audio(4800, 2000), turn_complete=True)
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(exotel_adapter, 'LiveVoiceCall', FakeCall)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.runner = object()
+    app.state.agent_app_name = 'test'
+    with TestClient(app) as client:
+        with client.websocket_connect('/telephony/exotel/media') as socket:
+            socket.send_json({'event': 'start', 'start': {'stream_sid': 'test-stream', 'media_format': {'sample_rate': 8000}}})
+            first = socket.receive_json()
+            clear = socket.receive_json()
+            second = socket.receive_json()
+            assert first['event'] == 'media'
+            assert struct.unpack('<1600h', base64.b64decode(first['media']['payload'])) == (1000,) * 1600
+            assert clear == {'event': 'clear', 'stream_sid': 'test-stream'}
+            assert second['event'] == 'media'
+            assert struct.unpack('<1600h', base64.b64decode(second['media']['payload'])) == (2000,) * 1600
+            socket.send_json({'event': 'stop'})

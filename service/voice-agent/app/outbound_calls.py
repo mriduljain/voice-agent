@@ -23,6 +23,13 @@ class OutboundCallService:
 
     async def start_call(self, call_id: str) -> CallRecord:
         call = await self.store.claim_queued_call(call_id)
+        return await self._place_call(call, call_id)
+
+    async def start_scheduled_call(self, call_id: str) -> CallRecord:
+        call = await self.store.claim_scheduled_call(call_id)
+        return await self._place_call(call, call_id)
+
+    async def _place_call(self, call: CallRecord | None, call_id: str) -> CallRecord:
         if call is None:
             raise CallUnavailableError("Call not found or not queued")
         try:

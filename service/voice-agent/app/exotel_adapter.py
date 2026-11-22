@@ -13,7 +13,7 @@ from app.exotel_events import apply_verified_status_callback
 from app.telephony_audio import LinearResampler
 from app.voice_runtime import LiveVoiceCall, pcm_mime_type
 from app.vendor_campaigns import SellerCallDetails, VendorCampaign
-from app.call_summaries import summarize_call
+from app.call_summaries import enqueue_summary
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -150,8 +150,16 @@ async def _media(websocket: WebSocket, *, call_id: str | None = None, outbound: 
                         if transcription and getattr(transcription, "finished", False) and getattr(transcription, "text", None):
                             await websocket.app.state.campaign_store.append_transcript(call_id, speaker, transcription.text)
 
+                interrupted = bool(getattr(event, "interrupted", False))
+                if interrupted:
+                    # Drop unsent samples and reset interpolation before the next turn.
+                    outbound_buffer.clear()
+                    outbound_resampler.reset()
+                    # Also clear frames already queued for playback by Exotel.
+                    await websocket.send_json({"event": "clear", "stream_sid": stream_sid})
+
                 content = getattr(event, "content", None)
-                if content:
+                if content and not interrupted:
                     for part in content.parts or []:
                         blob = getattr(part, "inline_data", None)
                         if blob and blob.data:
@@ -322,7 +330,7 @@ async def _media(websocket: WebSocket, *, call_id: str | None = None, outbound: 
             await call.close()
         if outbound and call_id and call is not None:
             try:
-                await asyncio.wait_for(summarize_call(websocket.app.state.campaign_store, call_id), timeout=30)
+                await enqueue_summary(websocket.app.state.campaign_store, call_id)
             except Exception:
                 logger.exception("Call summary could not be generated for call_id=%s", call_id)
         logger.info("Audio summary stream_sid=%s reason=%s duration_s=%.2f rate=%s input_frames=%s input_bytes=%s input_frame_sizes=%s invalid_frames=%s adk_events=%s gemini_pcm_events=%s gemini_mimes=%s output_frames=%s output_bytes=%s buffered_bytes=%s", stream_sid, end_reason, time.monotonic() - started_at, carrier_sample_rate, stats["in_frames"], stats["in_bytes"], sorted(input_sizes), stats["invalid_frames"], stats["adk_events"], stats["pcm_events"], sorted(output_mimes), stats["out_frames"], stats["out_bytes"], len(outbound_buffer))

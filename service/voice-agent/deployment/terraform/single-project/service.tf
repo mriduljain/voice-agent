@@ -36,6 +36,11 @@ resource "google_cloud_run_v2_service" "app" {
       }
 
       env {
+        name  = "VOICE_PRODUCTION"
+        value = "true"
+      }
+
+      env {
         name  = "GOOGLE_CLOUD_PROJECT"
         value = var.project_id
       }

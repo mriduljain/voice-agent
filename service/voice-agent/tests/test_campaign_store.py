@@ -109,3 +109,34 @@ async def test_carrier_events_correlate_and_never_reverse_terminal_status(tmp_pa
         assert (await store.get_call(other.id)).status == "busy"
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_unbound_calls_are_held_without_overwriting_carrier_state(tmp_path):
+    from datetime import timedelta
+    from sqlalchemy import update
+    from app.campaign_store import CallRecord, utc_now
+
+    store = CampaignStore(f"sqlite+aiosqlite:///{tmp_path / 'stale.db'}")
+    await store.initialize()
+    try:
+        campaign = await store.create_campaign('Campaign', 'Broker')
+        await store.approve_campaign(campaign.id)
+        stale = await store.create_call(campaign.id, '+919876543210', 'Stale')
+        bound = await store.create_call(campaign.id, '+919876543211', 'Bound')
+        fresh = await store.create_call(campaign.id, '+919876543212', 'Fresh')
+        for call in (stale, bound, fresh):
+            await store.claim_queued_call(call.id)
+        await store.bind_exotel_call(bound.id, 'provider-id')
+        async with store._session() as session:
+            await session.execute(update(CallRecord).where(CallRecord.id.in_([stale.id, bound.id])).values(started_at=utc_now() - timedelta(minutes=3)))
+            await session.commit()
+        assert await store.flag_stale_unbound_calls() == 1
+        assert (await store.get_call(stale.id)).status == 'dial_outcome_unknown'
+        assert (await store.get_call(bound.id)).status == 'dialing'
+        assert (await store.get_call(fresh.id)).status == 'dialing'
+        # Late, valid provider responses can still be associated for reconciliation.
+        assert (await store.bind_exotel_call(stale.id, 'late-provider-id')).status == 'dialing'
+        assert await store.flag_stale_unbound_calls() == 0
+    finally:
+        await store.close()

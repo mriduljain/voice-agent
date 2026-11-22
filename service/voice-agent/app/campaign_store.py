@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func, or_, select, update
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -43,6 +43,7 @@ class Campaign(Base):
 
 class CallRecord(Base):
     __tablename__ = "call_records"
+    __table_args__ = (Index("ix_call_records_status_completed_at", "status", "completed_at"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     campaign_id: Mapped[str] = mapped_column(ForeignKey("campaigns.id"), index=True)
@@ -71,11 +72,27 @@ class CampaignStore:
         self.engine: AsyncEngine | None = None
         self.session_factory: async_sessionmaker[AsyncSession] | None = None
 
-    async def initialize(self) -> None:
+    async def initialize(self, *, require_migrations: bool = False) -> None:
         self.engine = create_async_engine(self.database_uri)
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False)
-        async with self.engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
+        try:
+            async with self.engine.begin() as connection:
+                if require_migrations:
+                    from alembic.config import Config
+                    from alembic.migration import MigrationContext
+                    from alembic.script import ScriptDirectory
+                    config_path = Path(__file__).resolve().parent.parent / "alembic.ini"
+                    expected = set(ScriptDirectory.from_config(Config(str(config_path))).get_heads())
+                    actual = await connection.run_sync(lambda conn: set(MigrationContext.configure(conn).get_current_heads()))
+                    if not expected or actual != expected:
+                        raise RuntimeError("Campaign database schema is not at the required migration revision")
+                else:
+                    await connection.run_sync(Base.metadata.create_all)
+        except BaseException:
+            await self.engine.dispose()
+            self.engine = None
+            self.session_factory = None
+            raise
 
     async def close(self) -> None:
         if self.engine:
@@ -164,6 +181,73 @@ class CampaignStore:
                 return None
             return await session.get(CallRecord, call_id)
 
+    async def claim_scheduled_call(self, call_id: str) -> CallRecord | None:
+        """Reserve a due campaign call and its estimated budget atomically.
+
+        A locked campaign row serializes dispatches and budget edits across workers.
+        Reservations are retained for uncertain carrier outcomes.
+        """
+        from app.vendor_campaigns import (
+            CallBudgetReservation, CampaignBudget, SellerCallDetails, VendorCampaign,
+        )
+
+        async with self._session() as session:
+            call = await session.get(CallRecord, call_id)
+            if call is None or call.status != "queued":
+                return None
+            # UPDATE acquires a write lock on SQLite as well as a row lock on Postgres.
+            lock = await session.execute(
+                update(VendorCampaign).where(
+                    VendorCampaign.campaign_id == call.campaign_id,
+                    VendorCampaign.enabled.is_(True),
+                    VendorCampaign.scheduled_at <= utc_now(),
+                ).values(enabled=VendorCampaign.enabled)
+            )
+            if lock.rowcount != 1:
+                await session.rollback()
+                return None
+            details = await session.get(SellerCallDetails, call_id)
+            if details and details.scheduled_at:
+                scheduled = details.scheduled_at
+                if scheduled.tzinfo is None:
+                    scheduled = scheduled.replace(tzinfo=timezone.utc)
+                if scheduled > utc_now():
+                    await session.rollback()
+                    return None
+            budget = await session.get(CampaignBudget, call.campaign_id)
+            if budget:
+                reserved = await session.scalar(
+                    select(func.coalesce(func.sum(CallBudgetReservation.amount_minor), 0))
+                    .where(CallBudgetReservation.campaign_id == call.campaign_id)
+                )
+                # Previously started calls without reservations use the current rate.
+                historical = await session.scalar(
+                    select(func.count(CallRecord.id)).where(
+                        CallRecord.campaign_id == call.campaign_id,
+                        CallRecord.started_at.is_not(None),
+                        ~select(CallBudgetReservation.call_id).where(
+                            CallBudgetReservation.call_id == CallRecord.id
+                        ).exists(),
+                    )
+                )
+                spent = reserved + historical * budget.estimated_cost_per_call_minor
+                if budget.budget_minor is not None and spent + budget.estimated_cost_per_call_minor > budget.budget_minor:
+                    await session.rollback()
+                    return None
+            claimed = await session.execute(
+                update(CallRecord).where(CallRecord.id == call_id, CallRecord.status == "queued")
+                .values(status="dialing", started_at=utc_now())
+            )
+            if claimed.rowcount != 1:
+                await session.rollback()
+                return None
+            if budget:
+                session.add(CallBudgetReservation(call_id=call_id, campaign_id=call.campaign_id,
+                            amount_minor=budget.estimated_cost_per_call_minor, currency=budget.currency))
+            await session.commit()
+            await session.refresh(call)
+            return call
+
     async def bind_exotel_call(self, call_id: str, call_sid: str) -> CallRecord:
         """Associate a provider ID without overwriting a conflicting ID."""
         if not call_sid or len(call_sid) > 100:
@@ -172,8 +256,15 @@ class CampaignStore:
             result = await session.execute(
                 update(CallRecord)
                 .where(CallRecord.id == call_id,
-                       (CallRecord.exotel_call_sid.is_(None) | (CallRecord.exotel_call_sid == call_sid)))
-                .values(exotel_call_sid=call_sid)
+                       or_(CallRecord.exotel_call_sid == call_sid,
+                           (CallRecord.exotel_call_sid.is_(None) & CallRecord.status.in_(("dialing", "dial_outcome_unknown", "answered")))))
+                .values(exotel_call_sid=call_sid, status=case(
+                    (CallRecord.status == "dial_outcome_unknown", "dialing"),
+                    else_=CallRecord.status,
+                ), error=case(
+                    (CallRecord.status == "dial_outcome_unknown", None),
+                    else_=CallRecord.error,
+                ))
             )
             if result.rowcount != 1:
                 await session.rollback()
@@ -195,6 +286,18 @@ class CampaignStore:
                 .values(status="dial_outcome_unknown", error="Exotel request outcome requires reconciliation")
             )
             await session.commit()
+
+    async def flag_stale_unbound_calls(self, *, age: timedelta = timedelta(minutes=2)) -> int:
+        """Hold stale requests for reconciliation; never automatically redial."""
+        if age <= timedelta(0):
+            raise ValueError("Age must be positive")
+        async with self._session() as session:
+            result = await session.execute(update(CallRecord).where(
+                CallRecord.status == "dialing", CallRecord.exotel_call_sid.is_(None),
+                CallRecord.started_at.is_not(None), CallRecord.started_at <= utc_now() - age,
+            ).values(status="dial_outcome_unknown", error="Stale dial request requires carrier reconciliation"))
+            await session.commit()
+            return result.rowcount
 
     async def record_carrier_event(
         self, call_id: str, call_sid: str, *, status: str, stream_sid: str | None = None,

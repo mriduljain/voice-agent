@@ -2,6 +2,18 @@
 
 This document is the maintained architecture record for the voice platform. Update it after each implementation milestone. The detailed teaching guide remains in `docs/PROGRAMMER_GUIDE.md`.
 
+## Current implementation status
+
+GTMLeads and similar customers are **broker platforms**. Broker users can use the campaign console and `/vendor` API to create campaigns, configure business context, import CSV/XLSX seller lists, schedule calls, and inspect reports. Seller-specific schedules and additional fields are persisted. Scheduled dispatch claims calls atomically and reserves estimated cost against a configured campaign budget. These are estimates, not carrier invoices.
+
+Google identities can be mapped to broker roles (`viewer`, `operator`, `admin`); production mode rejects shared development keys and role-less mappings, and blocks development routes. Exotel outbound calls, verified status callbacks, and media correlation are wired to the campaign records. Verifiers must be configured separately: the direct-peer verifier is not suitable behind a proxy or tunnel. The existing user-validated call exercised an earlier temporary setup, not the current production configuration.
+
+The adapter sends an Exotel playback clear and drops locally buffered audio on an ADK interruption; this has only been tested with simulated streams. Finalized transcript events can be saved, and summary jobs persist with bounded retries when a summary model is configured. A delayed worker scan can recover missing jobs after a recorded terminal carrier event, but the grace period does not guarantee transcript completeness. Stale unbound dial requests are held as uncertain and can be reconciled manually without automatic redial. The worker currently runs in the application process, and SQLite is the default local database. Alembic supplies a versioned baseline, and production startup requires the database to be at migration head. Local PostgreSQL tests exercise concurrent workers and summary-job recovery. See `README.md` for configuration and operational limitations.
+
+**Before production:** validate Google sign-in with the actual OAuth client; protect and validate the Exotel ingress; provision durable shared storage and backups, validate migrations in staging, and provide a reliable worker; validate estimates against real billing and provide the desired charge reporting; configure and evaluate a working summary/judge model; test recovery, multi-worker behavior and PostgreSQL; and run an explicitly authorized end-to-end test before seller campaigns. No real seller calling is authorized by the local tests.
+
+The milestone sections below are historical records of development at the time they were written. Statements such as “not yet implemented” in those sections do not necessarily describe the current implementation; use this section and the README for current status.
+
 ## Architecture scope
 
 This platform supports both browser and telephone conversations:

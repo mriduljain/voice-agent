@@ -22,6 +22,8 @@ WORKDIR /code
 COPY ./pyproject.toml ./README.md ./uv.lock* ./
 
 COPY ./app ./app
+COPY ./alembic.ini ./alembic.ini
+COPY ./migrations ./migrations
 
 RUN uv sync --frozen
 
