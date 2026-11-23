@@ -20,7 +20,7 @@ resource "google_cloud_run_v2_service" "app" {
   deletion_protection = false
   ingress             = "INGRESS_TRAFFIC_ALL"
   labels = {
-    "created-by"                  = "agents-cli"
+    "created-by" = "agents-cli"
   }
 
   template {
@@ -33,6 +33,52 @@ resource "google_cloud_run_v2_service" "app" {
       env {
         name  = "APP_URL"
         value = "https://${var.project_name}-${data.google_project.project.number}.${var.region}.run.app"
+      }
+
+      dynamic "env" {
+        for_each = var.enable_campaign_database ? [1] : []
+        content {
+          name = "CAMPAIGN_DATABASE_URI"
+          value_source {
+            secret_key_ref {
+              secret  = var.campaign_database_uri_secret_id
+              version = var.campaign_database_uri_secret_version
+            }
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.enable_cloudflare_exotel_ingress ? {
+          EXOTEL_VERIFIER_MODE            = "cloudflare"
+          EXOTEL_CALLBACK_SOURCE_NETWORKS = join(",", var.exotel_callback_source_networks)
+          EXOTEL_STREAM_SOURCE_NETWORKS   = join(",", var.exotel_stream_source_networks)
+        } : {}
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.enable_cloudflare_exotel_ingress ? [1] : []
+        content {
+          name = "EXOTEL_CLOUDFLARE_ORIGIN_TOKEN"
+          value_source {
+            secret_key_ref {
+              secret  = var.exotel_cloudflare_origin_secret_id
+              version = var.exotel_cloudflare_origin_secret_version
+            }
+          }
+        }
+      }
+
+      dynamic "volume_mounts" {
+        for_each = var.enable_campaign_database ? [1] : []
+        content {
+          name       = "cloudsql"
+          mount_path = "/cloudsql"
+        }
       }
 
       env {
@@ -105,7 +151,17 @@ resource "google_cloud_run_v2_service" "app" {
       }
     }
 
-    service_account = google_service_account.app_sa.email
+    dynamic "volumes" {
+      for_each = var.enable_campaign_database ? [1] : []
+      content {
+        name = "cloudsql"
+        cloud_sql_instance {
+          instances = [google_sql_database_instance.campaigns[0].connection_name]
+        }
+      }
+    }
+
+    service_account                  = google_service_account.app_sa.email
     max_instance_request_concurrency = 8
 
     scaling {
@@ -132,5 +188,8 @@ resource "google_cloud_run_v2_service" "app" {
   # Make dependencies conditional to avoid errors.
   depends_on = [
     resource.google_project_service.services,
+    google_project_iam_member.campaign_database_client,
+    google_secret_manager_secret_iam_member.campaign_database_uri,
+    google_secret_manager_secret_iam_member.exotel_cloudflare_origin,
   ]
 }

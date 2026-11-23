@@ -130,8 +130,8 @@ def require_admin(authorization: str = Header(default="")) -> tuple[str, str, st
 
 
 @router.get("/auth/config")
-def auth_config():
-    return {"google_client_id": os.getenv("GOOGLE_SIGNIN_CLIENT_ID", ""), "local_keys_allowed": not is_production()}
+def auth_config(request: Request = None):
+    return {"google_client_id": os.getenv("GOOGLE_SIGNIN_CLIENT_ID", ""), "local_keys_allowed": not is_production(), "simulation": bool(request and getattr(request.app.state, "simulation_mode", False))}
 
 
 @router.get("/me")

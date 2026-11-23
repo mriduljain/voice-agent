@@ -51,3 +51,26 @@ async def test_schema_adoption_rejects_differences(tmp_path):
     assert 'no stamp applied' in result.stdout
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT count(*) FROM sqlite_master WHERE name = 'alembic_version'").fetchone()[0] == 0
+
+
+def test_production_requires_explicit_postgresql_uri(monkeypatch):
+    from app.campaign_store import build_campaign_store
+    monkeypatch.setenv('VOICE_PRODUCTION', 'true')
+    monkeypatch.delenv('CAMPAIGN_DATABASE_URI', raising=False)
+    with pytest.raises(RuntimeError, match='requires CAMPAIGN_DATABASE_URI'):
+        build_campaign_store()
+    monkeypatch.setenv('CAMPAIGN_DATABASE_URI', 'sqlite+aiosqlite:////tmp/not-durable.db')
+    with pytest.raises(RuntimeError, match='postgresql'):
+        build_campaign_store()
+    uri = 'postgresql+asyncpg://user:password@db.example/test'
+    monkeypatch.setenv('CAMPAIGN_DATABASE_URI', uri)
+    assert build_campaign_store().database_uri == uri
+
+
+def test_cloud_sql_socket_uri_passes_through_asyncpg():
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+    uri = 'postgresql+asyncpg://user:pass@/voice_campaigns?host=/cloudsql/project:region:instance'
+    _, options = PGDialect_asyncpg().create_connect_args(make_url(uri))
+    assert options['host'] == '/cloudsql/project:region:instance'
+    assert options['database'] == 'voice_campaigns'

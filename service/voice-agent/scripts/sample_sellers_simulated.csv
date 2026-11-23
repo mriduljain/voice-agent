@@ -1,0 +1,4 @@
+seller_name,phone_number,simulated_outcome,city
+Demo Seller One,+12025550100,completed,Example City
+Demo Seller Two,+12025550101,busy,Example City
+Demo Seller Three,+12025550102,no-answer,Example City

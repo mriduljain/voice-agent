@@ -31,7 +31,7 @@ from app.vendor_campaigns import router as vendor_router
 from app.campaign_worker import worker
 from app.exotel_client import ExotelClient, ExotelConfig
 from app.outbound_calls import OutboundCallService
-from app.exotel_verification import DirectSourceVerifier
+from app.exotel_verification import configured_verifiers
 from app.production_routes import ProductionRouteGuard, is_production
 from fastapi.responses import FileResponse
 from app.campaign_store import build_campaign_store
@@ -53,6 +53,9 @@ AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Reject partial verifier configuration before opening sessions or database pools.
+    callback_verifier, stream_verifier = configured_verifiers(os.environ)
+    app.state.dev_instance_id = os.getenv("VOICE_DEV_INSTANCE_ID", "")
     from app.agent import app as adk_app
     from app.agent import root_agent
 
@@ -80,10 +83,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if all(os.getenv(key) for key in required):
         config = ExotelConfig(account_sid=os.environ[required[0]], api_key=os.environ[required[1]], api_token=os.environ[required[2]], caller_id=os.environ[required[3]], stream_url=os.environ[required[4]], status_callback=os.environ[required[5]], api_base_url=os.getenv("EXOTEL_API_BASE_URL") or os.getenv("EXOTEL_BASE_URL") or "https://api.in.exotel.com")
         app.state.outbound_call_service = OutboundCallService(campaign_store, ExotelClient(config, http_session))
-    if os.getenv("EXOTEL_DIRECT_SOURCE_NETWORKS"):
-        verifier = DirectSourceVerifier(os.environ["EXOTEL_DIRECT_SOURCE_NETWORKS"].split(","))
-        app.state.exotel_callback_verifier = verifier
-        app.state.exotel_stream_verifier = verifier
+    if callback_verifier and stream_verifier:
+        app.state.exotel_callback_verifier = callback_verifier
+        app.state.exotel_stream_verifier = stream_verifier
     task = asyncio.create_task(worker(app))
     try:
         yield

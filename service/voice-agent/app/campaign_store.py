@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from app.production_routes import is_production
+
 
 class Base(DeclarativeBase):
     pass
@@ -343,6 +345,8 @@ class CampaignStore:
 def build_campaign_store() -> CampaignStore:
     """Build a local SQLite store or a deployment-specific async database URI."""
     uri = os.getenv("CAMPAIGN_DATABASE_URI")
+    if is_production() and (not uri or not uri.startswith("postgresql+asyncpg://")):
+        raise RuntimeError("Production requires CAMPAIGN_DATABASE_URI using postgresql+asyncpg")
     if uri:
         return CampaignStore(uri)
 

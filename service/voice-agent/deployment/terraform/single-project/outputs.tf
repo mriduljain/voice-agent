@@ -21,3 +21,13 @@ output "logs_bucket_name" {
   description = "Logs storage bucket name"
   value       = google_storage_bucket.logs_data_bucket.name
 }
+
+output "campaign_database_connection_name" {
+  description = "Cloud SQL connection name, when campaign storage is enabled."
+  value       = var.enable_campaign_database ? google_sql_database_instance.campaigns[0].connection_name : null
+}
+
+output "campaign_database_name" {
+  description = "Cloud SQL campaign database name, when campaign storage is enabled."
+  value       = var.enable_campaign_database ? google_sql_database.campaigns[0].name : null
+}

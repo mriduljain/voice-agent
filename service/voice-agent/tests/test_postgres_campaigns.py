@@ -120,3 +120,51 @@ async def test_postgres_recovers_missing_summary_job():
     finally:
         await first.close()
         await second.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_simulated_campaign_api_survives_restart(monkeypatch):
+    """Exercise imports, scheduling, reports and persisted budgets without a carrier."""
+    import httpx
+    from fastapi import FastAPI
+    from app.campaign_worker import process_due
+    from app.vendor_campaigns import router
+    from scripts.simulated_carrier import SimulatedOutboundCallService
+
+    uri = os.getenv('TEST_POSTGRES_DATABASE_URI')
+    if not uri:
+        pytest.skip('Set TEST_POSTGRES_DATABASE_URI to an isolated migrated PostgreSQL database')
+    monkeypatch.setenv('VENDOR_API_KEYS', '{"postgres-broker":"local-test-key"}')
+    store = CampaignStore(uri)
+    await store.initialize(require_migrations=True)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.campaign_store = store
+    app.state.outbound_call_service = SimulatedOutboundCallService(store)
+    app.state.exotel_callback_verifier = app.state.exotel_stream_verifier = lambda request: False
+    headers = {'Authorization': 'Bearer local-test-key'}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test', headers=headers) as client:
+            response = await client.post('/vendor/campaigns', json={'name': 'Postgres rehearsal', 'business_name': 'Test broker'})
+            assert response.status_code == 201
+            path = '/vendor/campaigns/' + response.json()['id']
+            csv_data = b'seller_name,phone_number,simulated_outcome,scheduled_at\nDemo Now,+12025550100,completed,\nDemo Later,+12025550101,busy,2099-01-01T12:00:00+00:00\n'
+            response = await client.post(path + '/sellers/csv', files={'file': ('sellers.csv', csv_data, 'text/csv')})
+            assert response.json() == {'imported': 2}
+            assert (await client.put(path + '/budget', json={'currency': 'INR', 'estimated_cost_per_call_minor': 50, 'budget_minor': 100})).status_code == 200
+            assert (await client.post(path + '/run')).status_code == 200
+            await process_due(store, app.state.outbound_call_service)
+            await store.close()
+            store = CampaignStore(uri)
+            await store.initialize(require_migrations=True)
+            app.state.campaign_store = store
+            calls = (await client.get(path + '/calls')).json()['calls']
+            by_name = {call['seller_name']: call for call in calls}
+            assert by_name['Demo Now']['status'] == 'completed'
+            assert by_name['Demo Later']['status'] == 'queued'
+            assert 'Simulated result' in (await client.get(path + '/report.csv')).text
+            budget = (await client.get(path + '/budget')).json()
+            assert budget['estimated_spend_minor'] == 50
+            assert budget['remaining_budget_minor'] == 50
+    finally:
+        await store.close()

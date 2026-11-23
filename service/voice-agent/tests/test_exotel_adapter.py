@@ -60,6 +60,7 @@ def test_media_echo():
             assert base64.b64decode(response["media"]["payload"]) == pcm
 
             socket.send_json({"event": "stop"})
+            assert socket.receive()["type"] == "websocket.close"
 
 
 def test_live_audio_is_resampled_and_short_turn_is_flushed(monkeypatch):
@@ -95,6 +96,7 @@ def test_live_audio_is_resampled_and_short_turn_is_flushed(monkeypatch):
             assert struct.unpack("<1600h", first) == (1000,) * 1600
             assert struct.unpack("<1600h", remainder) == (1000,) * 40 + (0,) * 1560
             socket.send_json({"event": "stop"})
+            assert socket.receive()["type"] == "websocket.close"
 
 
 def test_interruption_clears_carrier_and_discards_buffered_audio(monkeypatch):
@@ -133,3 +135,4 @@ def test_interruption_clears_carrier_and_discards_buffered_audio(monkeypatch):
             assert second['event'] == 'media'
             assert struct.unpack('<1600h', base64.b64decode(second['media']['payload'])) == (2000,) * 1600
             socket.send_json({'event': 'stop'})
+            assert socket.receive()["type"] == "websocket.close"

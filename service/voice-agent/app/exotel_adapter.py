@@ -5,9 +5,10 @@ import json
 import logging
 import time
 import uuid
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 
 from app.exotel_events import apply_verified_status_callback
 from app.telephony_audio import LinearResampler
@@ -22,8 +23,10 @@ logger = logging.getLogger("uvicorn.error")
 router = APIRouter(prefix="/telephony/exotel", tags=["exotel"])
 
 @router.get("/health")
-async def health():
-    return {"status": "ok"}
+async def health(request: Request):
+    instance = getattr(request.app.state, "dev_instance_id", "")
+    headers = {"X-Voice-Dev-Instance": instance} if instance else {}
+    return JSONResponse({"status": "ok"}, headers=headers)
 
 
 @router.post("/status")
@@ -334,3 +337,7 @@ async def _media(websocket: WebSocket, *, call_id: str | None = None, outbound: 
             except Exception:
                 logger.exception("Call summary could not be generated for call_id=%s", call_id)
         logger.info("Audio summary stream_sid=%s reason=%s duration_s=%.2f rate=%s input_frames=%s input_bytes=%s input_frame_sizes=%s invalid_frames=%s adk_events=%s gemini_pcm_events=%s gemini_mimes=%s output_frames=%s output_bytes=%s buffered_bytes=%s", stream_sid, end_reason, time.monotonic() - started_at, carrier_sample_rate, stats["in_frames"], stats["in_bytes"], sorted(input_sizes), stats["invalid_frames"], stats["adk_events"], stats["pcm_events"], sorted(output_mimes), stats["out_frames"], stats["out_bytes"], len(outbound_buffer))
+        if end_reason == "stop":
+            # Signal that call cleanup completed before the peer closes its side.
+            with suppress(WebSocketDisconnect, RuntimeError, OSError):
+                await websocket.close(code=1000)

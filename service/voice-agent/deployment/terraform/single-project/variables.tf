@@ -47,3 +47,65 @@ variable "app_sa_roles" {
     "roles/serviceusage.serviceUsageConsumer",
   ]
 }
+
+variable "enable_campaign_database" {
+  description = "Opt in to billable Cloud SQL resources and Cloud Run database wiring."
+  type        = bool
+  default     = false
+}
+
+variable "campaign_database_tier" {
+  description = "Cloud SQL instance tier; select and price for the deployment environment."
+  type        = string
+  default     = "db-custom-1-3840"
+}
+
+variable "campaign_database_uri_secret_id" {
+  description = "ID of an existing Secret Manager secret containing the async PostgreSQL URI."
+  type        = string
+  default     = ""
+}
+
+variable "campaign_database_uri_secret_version" {
+  description = "Secret version for the database URI; pin a numbered version for production."
+  type        = string
+  default     = "latest"
+}
+
+variable "enable_cloudflare_exotel_ingress" {
+  description = "Opt in to application-side Cloudflare verification; this does not configure or verify the Cloudflare edge."
+  type        = bool
+  default     = false
+}
+
+variable "exotel_cloudflare_origin_secret_id" {
+  description = "Existing Secret Manager secret ID containing the Cloudflare origin token."
+  type        = string
+  default     = ""
+}
+
+variable "exotel_cloudflare_origin_secret_version" {
+  description = "Cloudflare origin token secret version; pin a numbered version for production."
+  type        = string
+  default     = "latest"
+}
+
+variable "exotel_callback_source_networks" {
+  description = "Exotel callback CIDRs confirmed for this account."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for network in var.exotel_callback_source_networks : can(cidrhost(network, 0)) && !endswith(network, "/0")])
+    error_message = "Callback networks must be valid CIDRs and cannot include /0."
+  }
+}
+
+variable "exotel_stream_source_networks" {
+  description = "Exotel WebSocket CIDRs confirmed for this account."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for network in var.exotel_stream_source_networks : can(cidrhost(network, 0)) && !endswith(network, "/0")])
+    error_message = "Stream networks must be valid CIDRs and cannot include /0."
+  }
+}
