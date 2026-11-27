@@ -53,3 +53,23 @@ Exotel sends the platform call-status updates and a live audio connection. Befor
 5. **Run an authorized test call:** After the hosted setup is ready, validate audio, interruptions, call status, transcript and report using a number whose owner has explicitly agreed. Do this before any seller campaign.
 
 The local tests do not authorize real seller calls. Detailed implementation and deployment instructions are in the [programmer guide](PROGRAMMER_GUIDE.md).
+
+## Cloud hosting cost estimates
+
+For the proposed Oregon deployment (`us-west1`), budget **about $122/month** for the current sizing with both services running continuously, or **about $36/month** if both run only during weekday business hours. These are USD list-price estimates checked November 26, 2026. The example uses 730 hours for an always-on month and 196 hours for a weekday-only month (22 weekdays × 8 hours, plus 20 hours for startup, maintenance and call completion).
+
+| Monthly hosting component | How it is calculated | Always on | Weekdays only |
+| --- | --- | ---: | ---: |
+| Cloud Run, one instance with 1 vCPU and 4 GiB | `($0.000018 + 4 × $0.000002) × 3,600 × running hours` | $68.33 | $18.35 |
+| Cloud SQL, zonal PostgreSQL Enterprise with 1 vCPU and 3.75 GiB | `($0.0413 + 3.75 × $0.007) × running hours` | $49.31 | $13.24 |
+| Cloud SQL SSD and backups | `20 GiB × $0.17 + 10 GiB × $0.08`, assuming 10 GiB of billable backup usage | $4.20 | $4.20 |
+| **Estimated subtotal** | Before free-tier credits and other charges | **$121.84** | **$35.79** |
+
+If only Cloud Run follows weekday hours and Cloud SQL stays on, the subtotal is **$71.86/month**. The Cloud Run instance-based free tier can reduce these examples by up to **$5.22/month** if the billing account has its full allowance available. Extra Cloud Run instances, database growth, a temporary restore instance, and retained storage can raise the total. Allow separately for Cloud SQL IP charges where applicable, networking, builds and image storage, secrets, logging, and any paid Cloudflare or load-balancer resources required by the final ingress design. Exotel minutes and Gemini Live and summary-model usage are separate from hosting. [Cloud Run pricing](https://cloud.google.com/run/pricing) · [Cloud SQL pricing](https://cloud.google.com/sql/pricing)
+
+### Keep staging costs low
+
+- **For occasional testing**, start staging on demand and shut it down after each test session. For regular use, automate a weekday window such as 9 a.m.–5 p.m. in the team's chosen time zone, with time on both ends for startup and call completion. Google Cloud Scheduler can trigger the start and stop workflow. Two scheduler jobs cost up to $0.20/month before the billing account's three free jobs. [Cloud Run manual scaling](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling) · [Cloud Scheduler pricing](https://cloud.google.com/scheduler/pricing)
+- **Start the database before the app.** Wait for Cloud SQL to be ready, then set Cloud Run to one manual instance so the in-process campaign scheduler runs between requests. After hours, set Cloud Run's manual instance count to zero, then stop Cloud SQL. Setting an autoscaling minimum of zero still allows incoming requests to start an instance. Stopping Cloud SQL saves compute charges while storage, backups and applicable IP charges continue. Verify backup completion with the chosen schedule. [Cloud Run manual scaling](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling) · [Start and stop Cloud SQL](https://docs.cloud.google.com/sql/docs/postgres/start-stop-restart-instance)
+- **Allow time for calls to finish.** Stop new dispatches before shutdown and wait for active calls, status callbacks and pending summaries. While Cloud Run is disabled, the broker console and Exotel endpoints are unavailable. Verify how Exotel handles late callbacks before using scheduled shutdown with real campaigns, and check that queued calls resume within the intended calling window the next workday.
+- **Start with one Cloud Run instance.** For synthetic staging, test whether a smaller Cloud Run memory allocation or shared-core Cloud SQL tier can handle campaign imports, migrations and the restore drill. Shared-core Cloud SQL tiers have no SLA. Use project-scoped billing alerts and review the first week's charges by service before increasing capacity. [Cloud SQL pricing](https://cloud.google.com/sql/pricing) · [Cloud Billing budgets](https://docs.cloud.google.com/billing/docs/how-to/budgets)

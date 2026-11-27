@@ -231,6 +231,23 @@ Before applying the opt-in configuration, select a project and region, create a 
 
 This configuration is preparation, not a complete production deployment: the initial service image is a placeholder, Google sign-in and Exotel ingress are not configured, the database user and secret version are not provisioned, and the Cloud Run/Cloud SQL connection and cloud backup restoration have not been validated. Applying the configuration creates billable resources and needs a reviewed plan. `terraform validate` checks syntax and provider schema, not deployment permissions or runtime behavior.
 
+For staging, run migrations from the same image digest you intend to deploy. Set `PROJECT_ID`, `REGION`, `MIGRATION_JOB`, `IMAGE_DIGEST`, `MIGRATION_SERVICE_ACCOUNT`, `CLOUD_SQL_CONNECTION_NAME` and `DATABASE_URI_SECRET_REF` first. The last value is the Secret Manager secret name and numeric version, in `NAME:VERSION` format. Grant the job identity Cloud SQL Client access and access to that secret. Keep the service on its current revision until the job succeeds. Serialize migration executions for each database.
+
+```bash
+gcloud run jobs deploy "$MIGRATION_JOB" \
+  --project="$PROJECT_ID" --region="$REGION" \
+  --image="$IMAGE_DIGEST" --service-account="$MIGRATION_SERVICE_ACCOUNT" \
+  --set-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
+  --set-secrets="CAMPAIGN_DATABASE_URI=$DATABASE_URI_SECRET_REF" \
+  --tasks=1 --max-retries=0 \
+  --command=/code/.venv/bin/alembic --args=upgrade,head
+
+gcloud run jobs execute "$MIGRATION_JOB" \
+  --project="$PROJECT_ID" --region="$REGION" --wait
+```
+
+For the staging restore drill, restore a Cloud SQL backup into a separate instance and run the service against a separate secret that points to the restored database. Use synthetic records to verify campaign and report data. Keep the restore environment free of carrier credentials. [Deploy a Cloud Run job](https://docs.cloud.google.com/sdk/gcloud/reference/run/jobs/deploy) · [Execute a Cloud Run job](https://docs.cloud.google.com/run/docs/execute/jobs)
+
 For the proposed Cloudflare carrier ingress, see [the staging design and verification checklist](cloudflare-ingress.md). The optional `cloudflare` verifier mode checks an edge-injected origin token and separately configured callback and media source ranges. **It does not configure or verify Cloudflare WAF, private origin access, or Exotel IP ranges.** Keep carrier dispatch disabled until those controls have been configured and tested for the actual deployment.
 
 The optional Terraform flag `enable_cloudflare_exotel_ingress` wires a Secret Manager origin token and separate source CIDRs into Cloud Run; it is **off by default** and does not set Cloudflare rules or secure the origin. Exotel's reported callback HMAC/Basic Auth contract has not been verified or implemented for this Voice AI endpoint. See [the ingress design](cloudflare-ingress.md) before enabling any carrier traffic.
