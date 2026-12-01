@@ -56,16 +56,18 @@ The local tests do not authorize real seller calls. Detailed implementation and 
 
 ## Cloud hosting cost estimates
 
-For low-traffic staging in Oregon (`us-west1`), estimate **$3/month for two hours per weekday** or **$58/month for 24/7 availability**, using the same right-sized setup in both cases. The comparison uses 22 weekdays, or 44 billable hours, and 730 hours for an always-on month. Prices are in USD and were checked November 26, 2026.
+For low-traffic staging in Oregon (`us-west1`), estimate **$3/month for two hours per weekday** or **$58/month for 24/7 availability** when the billing account's free Cloud Run usage is available. One Cloud Run instance keeps the campaign scheduler running while staging is open and serves the broker console and Exotel's live audio connection. Cloud SQL preserves queued calls, transcripts and reports between sessions. The comparison uses 22 weekdays, or 44 billable hours, and 730 hours for an always-on month. Prices are in USD and were checked November 26, 2026.
 
 | Monthly cost | Calculation | 2 hours per weekday | 24/7 |
 | --- | --- | ---: | ---: |
-| Cloud Run compute | One instance with 1 vCPU and 1 GiB at $0.072/hour before the free tier | $0.00 | $47.34 |
+| Cloud Run compute | One instance with 1 vCPU and 1 GiB at a standard rate of $0.072/hour. The amounts shown apply Google's free monthly usage. | $0.00 | $47.34 |
 | Cloud SQL compute | Zonal PostgreSQL Enterprise `db-f1-micro` at $0.0105/hour | $0.46 | $7.67 |
 | Database disk and backups | 10 GiB SSD × $0.17 plus 10 GiB of billable backup storage × $0.08 | $2.50 | $2.50 |
 | **Estimated monthly total** | Totals rounded to the nearest dollar | **$3** | **$58** |
 
-The Cloud Run free tier is a monthly allowance for CPU and memory shared across the billing account. With the full allowance available, it covers the entire **$3.17** Cloud Run charge for 44 hours. For 730 hours, Cloud Run costs **$52.56** at list price and the allowance covers **$5.22**, leaving **$47.34**. If other services have used the full Cloud Run allowance, the hosting totals are about **$6** and **$63**, respectively. [Cloud Run pricing](https://cloud.google.com/run/pricing) · [Cloud SQL pricing](https://cloud.google.com/sql/pricing)
+Cloud SQL compute costs **$0.105 for one five-day week** (2 hours × 5 days × $0.0105/hour). In the 22-weekday month shown above, it costs **$0.462** (2 hours × 22 days × $0.0105/hour). Disk and backups are billed separately throughout the month. [Cloud SQL pricing](https://cloud.google.com/sql/pricing)
+
+Google includes 240,000 vCPU-seconds and 450,000 GiB-seconds of memory usage each month at no charge for instance-based Cloud Run. Projects on the same billing account share those amounts. If the account has enough free usage remaining, all 44 hours of Cloud Run are covered and the standard **$3.17** charge drops to **$0.00**. At 730 hours, applying the entire month's free usage reduces the standard **$52.56** charge to **$47.34**. If other workloads have already used all the free usage, the hosting totals are about **$6** and **$63**, respectively. [Cloud Run pricing](https://cloud.google.com/run/pricing)
 
 ### What the estimate assumes
 
